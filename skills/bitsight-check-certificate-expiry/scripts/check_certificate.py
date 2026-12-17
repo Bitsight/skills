@@ -16,6 +16,7 @@ Usage:
                                 [--timeout SECS] [--api-token TOKEN] [--api-jwt JWT]
                                 [--probe-method {auto,socket,ct,api}]
                                 [--verbose]
+    python check_certificate.py --from-gather FILE [--threshold DAYS] [--lookahead DAYS]
 
 Configuration (CLI flag overrides env var overrides default):
 
@@ -41,8 +42,17 @@ Probe methods (how a cert's live expiry is determined):
              are batched per company (up to 20 observation IDs per call, made
              sequentially).
     auto   - probe google.com first; if its cert is not from Google Trust
-             Services a TLS-intercepting proxy is assumed and the script falls
-             back to ct. Otherwise socket. (default)
+             Services (or google.com cannot be reached) a TLS-intercepting proxy
+             is assumed and the script falls back to api. Otherwise socket.
+             (default)
+
+Gather mode (no network, no token):
+    --from-gather FILE runs the same analysis from a JSON file of responses the
+    calling LLM fetched through the Bitsight MCP connector, for sandboxes with
+    no outbound network. While the file lacks data the run needs, the script
+    prints {"status": "needs_data", "step": ..., "calls": [...]} with the exact
+    MCP calls to make next and exits 3. See the "Gather mode" section below for
+    the file shape.
 
 The token is never printed or echoed.
 
@@ -50,7 +60,9 @@ Exit codes:
     0 - no action needed
     1 - action needed (a cert is expiring/unreachable within threshold, or a
         company has an unrenewed cert within the lookahead window)
-    2 - configuration error (missing token / no companies)
+    2 - configuration error (missing token / no companies / unreadable gather
+        file) or network error (status "network_error": the API is unreachable)
+    3 - gather mode only: more data is needed (status "needs_data")
 
 Required third-party libraries: requests, python-dotenv, cryptography
 """
@@ -303,6 +315,10 @@ def _fetch_live_cert(hostname: str, port: int, connect_timeout: float) -> dict:
         # prepopulate_api_cache) before any walk runs. A miss here means this
         # endpoint was not among the API's results; we never probe directly.
         return _raw_from_expiry(None, "api_not_probed")
+    if PROBE_METHOD == "none":
+        # Gather mode where the user declined the live-certificates probe: only
+        # Bitsight's recorded expiry is known, nothing was checked live.
+        return _raw_from_expiry(None, "not_checked_live")
     return _fetch_live_cert_socket(hostname, port, connect_timeout)
 
 
@@ -557,6 +573,28 @@ def _post_live_certificates(
     return []
 
 
+def _observations_to_probe(
+    records: list[dict], window_days: int
+) -> tuple[dict[str, set[str]], dict[str, set[tuple[str, int]]]]:
+    """Observation IDs to probe per company guid, and each observation's endpoints.
+
+    Scoped to certs expiring within `window_days`. No lower bound: certs Bitsight
+    already records as expired must still be probed live — they may have been
+    quietly renewed, or may genuinely still be down (the most urgent case).
+    """
+    cutoff = _NOW + timedelta(days=window_days)
+    obs_by_guid: dict[str, set[str]] = {}
+    obs_endpoints: dict[str, set[tuple[str, int]]] = {}
+    for rec in records:
+        if rec["expiry_dt"] > cutoff:
+            continue
+        for oid in rec["observation_ids"]:
+            obs_by_guid.setdefault(rec["company_guid"], set()).add(oid)
+        for oid, eps in rec["obs_endpoints"].items():
+            obs_endpoints.setdefault(oid, set()).update(eps)
+    return obs_by_guid, obs_endpoints
+
+
 def prepopulate_api_cache(
     session: APISession,
     companies: list[dict],
@@ -578,19 +616,7 @@ def prepopulate_api_cache(
     masquerade as a portfolio full of expiring certs.
     """
     failures: list[str] = []
-    cutoff = _NOW + timedelta(days=window_days)
-    obs_by_guid: dict[str, set[str]] = {}
-    obs_endpoints: dict[str, set[tuple[str, int]]] = {}
-    for rec in records:
-        # No lower bound: certs Bitsight already records as expired must still be
-        # probed live — they may have been quietly renewed, or may genuinely still
-        # be down (the most urgent case). Only the upper (lookahead) bound applies.
-        if rec["expiry_dt"] > cutoff:
-            continue
-        for oid in rec["observation_ids"]:
-            obs_by_guid.setdefault(rec["company_guid"], set()).add(oid)
-        for oid, eps in rec["obs_endpoints"].items():
-            obs_endpoints.setdefault(oid, set()).update(eps)
+    obs_by_guid, obs_endpoints = _observations_to_probe(records, window_days)
 
     for company in companies:
         obs_ids = sorted(obs_by_guid.get(company["guid"], set()))
@@ -662,8 +688,17 @@ def discover_companies(session: APISession) -> list[dict]:
         },
     )
     resp.raise_for_status()
-    results = resp.json().get("results", [])
+    targets = select_target_companies(resp.json().get("results", []))
+    print(f"  Found {len(targets)} target company/companies.", file=sys.stderr)
+    return targets
 
+
+def select_target_companies(results: list[dict]) -> list[dict]:
+    """Keep the portfolio rows that are 'my company' or a subsidiary.
+
+    Takes raw /v2/portfolio `results` rows and returns {guid, name, my_company}
+    dicts. Pure function, no network: the gather mode reuses it.
+    """
     targets = []
     for r in results:
         # The distinguishing value lives in subscription_type.slug; the
@@ -679,7 +714,6 @@ def discover_companies(session: APISession) -> list[dict]:
                 "name": r.get("name"),
                 "my_company": is_my,
             })
-    print(f"  Found {len(targets)} target company/companies.", file=sys.stderr)
     return targets
 
 
@@ -750,11 +784,7 @@ def fetch_attribution(session: APISession, guid: str, asset: str) -> list[dict] 
     `all_matching_domains`. Read-only. Returns the raw list, or None on error.
     """
     url = f"{session._api_base}/v1/companies/{guid}/infrastructure/reasons/"
-    if _is_bare_ip(asset):
-        params = {"all_matching_cidrs": "true", "net_cidr": asset}
-    else:
-        params = {"all_matching_domains": "true", "domain": asset}
-    params["include_subsidiaries"] = ATTR_INCLUDE_SUBSIDIARIES
+    params = attribution_params(asset)
     params["source.slug"] = ""
     try:
         resp = session.get(url, params=params)
@@ -808,18 +838,22 @@ def summarize_attribution(raw: list[dict] | None) -> dict:
     return {"sources": sources, "reasons": reasons}
 
 
-def annotate_attribution(
-    auth: AuthInfo,
+def attribution_params(asset: str) -> dict:
+    """Query params for /infrastructure/reasons/: IP form or domain form."""
+    if _is_bare_ip(asset):
+        params: dict = {"all_matching_cidrs": "true", "net_cidr": asset}
+    else:
+        params = {"all_matching_domains": "true", "domain": asset}
+    params["include_subsidiaries"] = ATTR_INCLUDE_SUBSIDIARIES
+    return params
+
+
+def attribution_targets(
     companies: list[dict],
     next_expiry_by_company: list[dict],
     attention_records: list[dict],
-    api_base: str | None = None,
-) -> None:
-    """For every flagged (non-renewed) endpoint, attach an `attribution` field
-    explaining why its host is attributed to the company. Mutates the endpoint
-    dicts in place. Endpoints are resolved concurrently, deduplicated by
-    (guid, host); a per-thread session keeps the shared one thread-safe.
-    """
+) -> dict[tuple[str, str], list[dict]]:
+    """Flagged (non-renewed) endpoints grouped by (company guid, host)."""
     name_to_guid = {c["name"]: c["guid"] for c in companies}
     targets: dict[tuple[str, str], list[dict]] = {}
 
@@ -841,7 +875,22 @@ def annotate_attribution(
         for ep in cert.get("probe_results", []):
             if ep.get("status") != "renewed":
                 add(guid, ep)
+    return targets
 
+
+def annotate_attribution(
+    auth: AuthInfo,
+    companies: list[dict],
+    next_expiry_by_company: list[dict],
+    attention_records: list[dict],
+    api_base: str | None = None,
+) -> None:
+    """For every flagged (non-renewed) endpoint, attach an `attribution` field
+    explaining why its host is attributed to the company. Mutates the endpoint
+    dicts in place. Endpoints are resolved concurrently, deduplicated by
+    (guid, host); a per-thread session keeps the shared one thread-safe.
+    """
+    targets = attribution_targets(companies, next_expiry_by_company, attention_records)
     if not targets:
         return
 
@@ -1132,6 +1181,317 @@ def check_threshold(
 
 
 # ---------------------------------------------------------------------------
+# Result assembly (shared by the API run and the gather run)
+# ---------------------------------------------------------------------------
+
+API_PROBE_NOTE = (
+    "Live expiry was read via the Bitsight live-certificates API, which "
+    "probes each finding's endpoint server-side (outside your network) and "
+    "returns the actually-served leaf certificate — proxy-immune and "
+    "deployment-accurate. Endpoints the API could not reach carry its error "
+    "string (or 'api_no_certificate'); endpoints not returned by the API "
+    "show 'api_not_probed'. The API refuses non-public addresses.")
+
+NO_PROBE_NOTE = (
+    "The live-certificates probe was not run (the user declined it), so no "
+    "certificate was checked live. Every date is Bitsight's last-scan expiry and "
+    "every endpoint shows 'not_checked_live': a certificate may already have been "
+    "renewed. Treat the attention list as 'to confirm', not as confirmed expiring.")
+
+
+def build_result(
+    companies: list[dict],
+    all_records: list[dict],
+    threshold_days: int,
+    lookahead_days: int,
+    connect_timeout: float,
+    probe_failures: list[str],
+    proxy_warning: str | None,
+    annotate,
+    data_source: str,
+) -> tuple[dict, bool]:
+    """Run the walks, attach attribution via `annotate`, and build the JSON result.
+
+    `annotate(next_expiry_by_company, attention_records)` fills the `attribution`
+    fields. Returns (result, action_required).
+    """
+    print("Walking upcoming expirations per company...", file=sys.stderr)
+    next_expiry_by_company = next_unrenewed_per_company(
+        all_records, companies, lookahead_days, connect_timeout)
+
+    print("Checking threshold window...", file=sys.stderr)
+    attention_records, findings_checked, renewed, still_expiring = check_threshold(
+        all_records, threshold_days, connect_timeout)
+
+    # Explain WHY each flagged endpoint is attributed to its company, so the
+    # report can say whether it came in via a cert, DNS record, WHOIS
+    # registration or was customer-provided.
+    print("Resolving infrastructure attribution for flagged endpoints...", file=sys.stderr)
+    annotate(next_expiry_by_company, attention_records)
+
+    has_unrenewed = any(
+        row["cert"] and not row["cert"]["already_renewed"]
+        for row in next_expiry_by_company
+    )
+    action_required = bool(attention_records) or has_unrenewed
+
+    # If the server-side probe failed for some companies, the affected certs
+    # show 'api_not_probed' and get conservatively counted as not-renewed. Flag
+    # that explicitly so a wholesale probe failure (e.g. HTTP 405/403) isn't
+    # mistaken for a portfolio genuinely full of expiring certs.
+    probe_warning = None
+    if probe_failures:
+        probe_warning = (
+            "The Bitsight live-certificates API did not return results for "
+            f"{len(probe_failures)} probe batch(es); those certificates could "
+            "not be verified live and appear as 'api_not_probed' (counted as "
+            "not-renewed). Results may be incomplete. Details: "
+            + "; ".join(probe_failures))
+
+    probe_method_note = None
+    if PROBE_METHOD == "ct":
+        probe_method_note = (
+            "Live expiry was read from Certificate Transparency logs (crt.sh), "
+            "not a direct TLS probe (ct was requested). 'renewed' means a newer "
+            "cert has been ISSUED for the domain; it does not confirm the cert is "
+            "deployed, and bare IPs / non-standard ports cannot be checked this "
+            "way (status 'ct_no_ip_lookup' or 'ct_no_match').")
+    elif PROBE_METHOD == "api":
+        probe_method_note = API_PROBE_NOTE
+    elif PROBE_METHOD == "none":
+        probe_method_note = NO_PROBE_NOTE
+
+    result = {
+        "status": "ok",
+        "generated": _NOW.isoformat(),
+        "data_source": data_source,
+        "threshold_days": threshold_days,
+        "lookahead_days": lookahead_days,
+        "probe_method": PROBE_METHOD,
+        "probe_method_note": probe_method_note,
+        "probe_warning": probe_warning,
+        "proxy_warning": proxy_warning,
+        "companies_checked": [
+            {"name": c["name"], "guid": c["guid"], "my_company": c["my_company"]}
+            for c in companies
+        ],
+        "next_expiry_by_company": next_expiry_by_company,
+        "attention_records": attention_records,
+        "summary": {
+            "findings_checked": findings_checked,
+            "unique_endpoints_probed": len(_probe_cache),
+            "renewed": renewed,
+            "still_expiring_or_unreachable": still_expiring,
+        },
+        "action_required": action_required,
+    }
+    return result, action_required
+
+
+# ---------------------------------------------------------------------------
+# Gather mode — no network: the data was fetched through the Bitsight MCP
+# ---------------------------------------------------------------------------
+#
+# A sandbox with no outbound network can still reach Bitsight through the
+# Bitsight MCP connector. The model makes the calls, saves the responses to a
+# gather JSON file, and runs `--from-gather FILE`. The script then runs the exact
+# same parsing, walks and classification as the API run. When the file lacks
+# data the run needs, it prints {"status": "needs_data", "calls": [...]} naming
+# the next MCP calls to make, and exits 3. Gather file shape (all keys optional
+# until a needs_data step asks for them):
+#
+#   {
+#     "portfolio": [ /v2/portfolio results rows ],     # or "companies": [{guid,name,my_company}]
+#     "findings": { "<guid>": [ finding rows ] },      # raw API rows or compact rows
+#     "live_certificates": { "<guid>": [ results rows ] },
+#     "live_certificates_declined": false,
+#     "attribution": { "<guid>": { "<host>": [ reasons rows ] } },
+#     "attribution_skipped": false
+#   }
+#
+# A compact finding row is {"rolledup_observation_id", "endDate", "subjectName",
+# "dnsName": [...], "endpoints": ["host[ip]:port" | "ip:port", ...],
+# "assets": ["host", ...]} — the leaf certificate only.
+
+GATHER_EXIT = 3
+# The MCP gateway times out a call after about 50 s, and the service probes a
+# batch's endpoints within one request, so MCP batches stay small and short.
+GATHER_PROBE_BATCH = 5
+GATHER_PROBE_TIMEOUT = 5
+FINDINGS_FIELDS = ("rolledup_observation_id,assets.asset,"
+                   "details.diligence_annotations.attributed_observed_ips,"
+                   "details.diligence_annotations.certchain.endDate,"
+                   "details.diligence_annotations.certchain.subjectName,"
+                   "details.diligence_annotations.certchain.dnsName")
+
+
+def _normalize_gather_finding(row: dict) -> dict:
+    """Turn a compact gather row into the raw API finding shape the parser reads."""
+    if "details" in row:
+        return row
+    assets = []
+    for a in row.get("assets") or []:
+        assets.append(a if isinstance(a, dict) else {"asset": a})
+    dns = row.get("dnsName") or []
+    return {
+        "rolledup_observation_id": row.get("rolledup_observation_id"),
+        "assets": assets,
+        "details": {"diligence_annotations": {
+            "attributed_observed_ips": row.get("endpoints") or [],
+            "certchain": [{
+                "endDate": row.get("endDate"),
+                "subjectName": row.get("subjectName"),
+                "dnsName": dns if isinstance(dns, list) else [dns],
+            }],
+        }},
+    }
+
+
+def _needs_data(step: str, instructions: str, calls: list[dict], **extra) -> NoReturn:
+    print(f"Gather incomplete: {step} ({len(calls)} call(s) to make).", file=sys.stderr)
+    _emit({"status": "needs_data", "step": step, "instructions": instructions,
+           "calls": calls, **extra}, GATHER_EXIT)
+
+
+def run_from_gather(path: str, threshold_days: int, lookahead_days: int,
+                    connect_timeout: float) -> NoReturn:
+    """Run the whole check from a gather file. Makes no network call."""
+    global PROBE_METHOD
+    try:
+        with open(path, encoding="utf-8") as fh:
+            gather = json.load(fh)
+    except (OSError, ValueError) as exc:
+        _emit({"status": "config_error",
+               "error": f"Could not read gather file {path}: {exc}"}, 2)
+    if not isinstance(gather, dict):
+        _emit({"status": "config_error",
+               "error": "The gather file must hold one JSON object."}, 2)
+
+    window_days = max(threshold_days, lookahead_days)
+    window_cutoff = (_NOW + timedelta(days=window_days)).date().isoformat()
+
+    # Step 1 — target companies.
+    if gather.get("companies"):
+        companies = [{"guid": c["guid"], "name": c["name"],
+                      "my_company": bool(c.get("my_company"))}
+                     for c in gather["companies"]]
+    elif gather.get("portfolio"):
+        companies = select_target_companies(gather["portfolio"])
+    else:
+        _needs_data(
+            "portfolio",
+            "Fetch the portfolio (follow links.next until it is null) and store every "
+            "results row under gather.portfolio.",
+            [{"tool": "invoke_query_api", "api_name": "/v2/portfolio", "method": "GET",
+              "args": {"fields": "guid,name,subscription_type", "scope": "spm-and-tree",
+                       "limit": 100}}])
+    if not companies:
+        _emit({"status": "config_error",
+               "error": "No 'my company' or subsidiary companies found in the portfolio."}, 2)
+
+    # Step 2 — SSL certificate findings per company.
+    findings = gather.get("findings") or {}
+    missing = [c for c in companies if c["guid"] not in findings]
+    if missing:
+        _needs_data(
+            "findings",
+            "For each company, page the findings (follow links.next until it is null) "
+            "and store the rows under gather.findings.<company_guid> (an empty list when "
+            "the company has none). To keep the file small you may store compact rows and "
+            f"drop any finding whose leaf certificate (certchain[0]) endDate is after "
+            f"{window_cutoff}, but keep the one with the soonest endDate after that date "
+            "for each company (it is reported as nearest_expiry).",
+            [{"tool": "invoke_query_api", "company_guid": c["guid"], "company_name": c["name"],
+              "api_name": f"/v1/companies/{c['guid']}/findings", "method": "GET",
+              "args": {"risk_vector": "ssl_certificates", "affects_rating": True,
+                       "limit": 100, "fields": FINDINGS_FIELDS}}
+             for c in missing],
+            omit_after=window_cutoff)
+
+    all_records: list[dict] = []
+    for company in companies:
+        rows = [_normalize_gather_finding(r) for r in findings.get(company["guid"]) or []]
+        records = parse_company_findings(company, rows)
+        print(f"  {company['name']}: {len(rows)} findings -> {len(records)} unique cert(s).",
+              file=sys.stderr)
+        all_records.extend(records)
+
+    # Step 3 — server-side live-certificates probe.
+    obs_by_guid, obs_endpoints = _observations_to_probe(all_records, window_days)
+    declined = bool(gather.get("live_certificates_declined"))
+    live = gather.get("live_certificates")
+    if declined:
+        PROBE_METHOD = "none"
+    else:
+        PROBE_METHOD = "api"
+        live = live or {}
+        pending = [c for c in companies
+                   if obs_by_guid.get(c["guid"]) and c["guid"] not in live]
+        if pending:
+            calls = []
+            for c in pending:
+                ids = sorted(obs_by_guid[c["guid"]])
+                for i in range(0, len(ids), GATHER_PROBE_BATCH):
+                    calls.append({
+                        "tool": "invoke_mutate_api", "company_guid": c["guid"],
+                        "company_name": c["name"],
+                        "api_name": f"/v1/companies/{c['guid']}/findings/live-certificates",
+                        "method": "POST",
+                        "args": {"rolledup_observation_ids": ids[i:i + GATHER_PROBE_BATCH],
+                                 "timeout": max(1, min(GATHER_PROBE_TIMEOUT,
+                                                       int(connect_timeout)))},
+                    })
+            _needs_data(
+                "live_certificates",
+                "Make each call and append its results[] rows to "
+                "gather.live_certificates.<company_guid>. The Bitsight MCP lists this "
+                "read-only probe as a mutating call, so it asks the user to confirm "
+                "('trust this endpoint' covers every batch). If a call times out (504), "
+                "split its ids in two and make two calls; if a call for a single id times "
+                "out, append {\"rolledup_observation_id\": <id>, \"error\": "
+                "\"probe_timeout\"} for it instead. If the user declines, set "
+                "gather.live_certificates_declined to true and run again.",
+                calls)
+        for guid_results in live.values():
+            for result in guid_results or []:
+                _store_api_result(result, obs_endpoints)
+        print(f"  Gathered probe filled {len(_probe_cache)} endpoint(s).", file=sys.stderr)
+
+    # Step 4 — attribution for flagged endpoints, then the result.
+    attribution = gather.get("attribution")
+    skipped = bool(gather.get("attribution_skipped"))
+
+    def annotate(next_expiry_by_company: list[dict], attention_records: list[dict]) -> None:
+        targets = attribution_targets(companies, next_expiry_by_company, attention_records)
+        if not targets or skipped:
+            return
+        if attribution is None:
+            _needs_data(
+                "attribution",
+                "Optional. Make each call and store its response list under "
+                "gather.attribution.<company_guid>.<host>. To skip this step, set "
+                "gather.attribution_skipped to true and run again.",
+                [{"tool": "invoke_query_api", "company_guid": guid, "host": host,
+                  "api_name": f"/v1/companies/{guid}/infrastructure/reasons/",
+                  "method": "GET",
+                  "args": {k: (v == "true") if v in ("true", "false") else v
+                           for k, v in attribution_params(host).items()}}
+                 for (guid, host) in sorted(targets)])
+        for (guid, host), eps in targets.items():
+            raw = (attribution.get(guid) or {}).get(host)
+            if raw is None:
+                continue  # lookup not gathered: leave `attribution` absent
+            summ = summarize_attribution(raw if isinstance(raw, list) else None)
+            for ep in eps:
+                ep["attribution"] = summ
+
+    result, action_required = build_result(
+        companies, all_records, threshold_days, lookahead_days, connect_timeout,
+        [], None, annotate, "bs-mcp gather")
+    _emit(result, 1 if action_required else 0)
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -1165,6 +1525,11 @@ def main() -> None:
                              "api (Bitsight live-certificates, server-side, "
                              "proxy-immune and deployment-accurate), or auto "
                              "(socket unless a TLS proxy is detected). Default auto.")
+    parser.add_argument("--from-gather", metavar="FILE", default=None,
+                        help="Run with no network from a gather JSON file of responses "
+                             "fetched through the Bitsight MCP. Needs no token. Prints "
+                             "status needs_data (exit 3) with the next calls to make "
+                             "while data is missing.")
     parser.add_argument("--verbose", "-v", action="store_true",
                         help="Dump raw API response JSON to stderr for debugging.")
     args = parser.parse_args()
@@ -1182,6 +1547,9 @@ def main() -> None:
     probe_method_arg = (args.probe_method
                         or _clean_env(os.environ.get("CERT_PROBE_METHOD"))
                         or "auto")
+
+    if args.from_gather:
+        run_from_gather(args.from_gather, threshold_days, lookahead_days, connect_timeout)
 
     if not api_token and not api_jwt:
         _emit({
@@ -1236,6 +1604,15 @@ def main() -> None:
     except requests.HTTPError as exc:
         _emit({"status": "config_error",
                "error": f"Failed to fetch portfolio: {exc}"}, 2)
+    except requests.RequestException as exc:
+        # No route to the API at all (sandbox without outbound network, DNS
+        # failure, blocked egress). The MCP path still works: see --from-gather.
+        _emit({"status": "network_error",
+               "error": f"Could not reach the Bitsight API at {api_base}: "
+                        f"{type(exc).__name__}",
+               "hint": ("This environment cannot reach the Bitsight API. If the "
+                        "Bitsight MCP connector is available, gather the data "
+                        "through it and run with --from-gather FILE.")}, 2)
 
     if not companies:
         _emit({"status": "config_error",
@@ -1273,82 +1650,13 @@ def main() -> None:
             session, companies, all_records,
             max(threshold_days, lookahead_days), connect_timeout)
 
-    # Step 5: per-company next-unrenewed walk.
-    print("Walking upcoming expirations per company...", file=sys.stderr)
-    next_expiry_by_company = next_unrenewed_per_company(
-        all_records, companies, lookahead_days, connect_timeout)
+    def annotate(next_expiry_by_company: list[dict], attention_records: list[dict]) -> None:
+        annotate_attribution(auth, companies, next_expiry_by_company, attention_records,
+                             api_base)
 
-    # Step 6: threshold check.
-    print("Checking threshold window...", file=sys.stderr)
-    attention_records, findings_checked, renewed, still_expiring = check_threshold(
-        all_records, threshold_days, connect_timeout)
-
-    # Step 6b: explain WHY each flagged endpoint is attributed to its company, so
-    # the report can say whether it came in via a cert, DNS record, WHOIS
-    # registration or was customer-provided.
-    print("Resolving infrastructure attribution for flagged endpoints...", file=sys.stderr)
-    annotate_attribution(auth, companies, next_expiry_by_company, attention_records, api_base)
-
-    has_unrenewed = any(
-        row["cert"] and not row["cert"]["already_renewed"]
-        for row in next_expiry_by_company
-    )
-    action_required = bool(attention_records) or has_unrenewed
-
-    # If the server-side probe failed for some companies, the affected certs
-    # show 'api_not_probed' and get conservatively counted as not-renewed. Flag
-    # that explicitly so a wholesale probe failure (e.g. HTTP 405/403) isn't
-    # mistaken for a portfolio genuinely full of expiring certs.
-    probe_warning = None
-    if probe_failures:
-        probe_warning = (
-            "The Bitsight live-certificates API did not return results for "
-            f"{len(probe_failures)} probe batch(es); those certificates could "
-            "not be verified live and appear as 'api_not_probed' (counted as "
-            "not-renewed). Results may be incomplete. Details: "
-            + "; ".join(probe_failures))
-
-    probe_method_note = None
-    if PROBE_METHOD == "ct":
-        probe_method_note = (
-            "Live expiry was read from Certificate Transparency logs (crt.sh), "
-            "not a direct TLS probe (a TLS-intercepting proxy was detected or ct "
-            "was requested). 'renewed' means a newer cert has been ISSUED for the "
-            "domain; it does not confirm the cert is deployed, and bare IPs / "
-            "non-standard ports cannot be checked this way (status 'ct_no_ip_lookup' "
-            "or 'ct_no_match').")
-    elif PROBE_METHOD == "api":
-        probe_method_note = (
-            "Live expiry was read via the Bitsight live-certificates API, which "
-            "probes each finding's endpoint server-side (outside your network) and "
-            "returns the actually-served leaf certificate — proxy-immune and "
-            "deployment-accurate. Endpoints the API could not reach carry its error "
-            "string (or 'api_no_certificate'); endpoints not returned by the API "
-            "show 'api_not_probed'. The API refuses non-public addresses.")
-
-    result = {
-        "status": "ok",
-        "generated": _NOW.isoformat(),
-        "threshold_days": threshold_days,
-        "lookahead_days": lookahead_days,
-        "probe_method": PROBE_METHOD,
-        "probe_method_note": probe_method_note,
-        "probe_warning": probe_warning,
-        "proxy_warning": proxy_warning,
-        "companies_checked": [
-            {"name": c["name"], "guid": c["guid"], "my_company": c["my_company"]}
-            for c in companies
-        ],
-        "next_expiry_by_company": next_expiry_by_company,
-        "attention_records": attention_records,
-        "summary": {
-            "findings_checked": findings_checked,
-            "unique_endpoints_probed": len(_probe_cache),
-            "renewed": renewed,
-            "still_expiring_or_unreachable": still_expiring,
-        },
-        "action_required": action_required,
-    }
+    result, action_required = build_result(
+        companies, all_records, threshold_days, lookahead_days, connect_timeout,
+        probe_failures, proxy_warning, annotate, "api")
 
     print(f"Done. Cache size: {len(_probe_cache)}. Action required: {action_required}.",
           file=sys.stderr)
